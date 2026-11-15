@@ -13,9 +13,9 @@ x-images:
 
 networks:
   nextcloud-network:
-    external: true
+    # external: true # When disabled will create the networks with docker compose
   traefik-network:
-    external: true
+    # external: true
 
 volumes:
   nextcloud-data:
