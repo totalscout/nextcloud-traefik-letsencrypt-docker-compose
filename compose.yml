@@ -4,8 +4,9 @@
 # variable in .env overrides the default for anyone who wants to pin
 # differently; .env itself carries only secrets and deliberate overrides.
 # CI (Trivy scans, check-pin-freshness, the ephemeral test .env) reads the
-# pins from these four lines — this block is the single source of truth.
+# pins from these lines — this block is the single source of truth.
 x-images:
+  step-ca: &step-ca-image ${STEP_CA_IMAGE_TAG:-smallstep/step-ca:${STEP_CA_IMAGE_VERSION:-0.30.2}}
   traefik: &traefik-image ${TRAEFIK_IMAGE_TAG:-traefik:${TRAEFIK_IMAGE_VERSION:-3.7@sha256:b7b1b31e6440de0b1f7c4e0f6cf0a0f3f004866761d30c025fe00c80daaf7d9c}}
   postgres: &postgres-image ${NEXTCLOUD_POSTGRES_IMAGE_TAG:-postgres:${NEXTCLOUD_POSTGRES_IMAGE_VERSION:-16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9}}
   redis: &redis-image ${NEXTCLOUD_REDIS_IMAGE_TAG:-redis:${NEXTCLOUD_REDIS_IMAGE_VERSION:-7.4@sha256:2e3eb11462c4e3759e6972678dd051d150ff54b1e60714b3c33b701260172a90}}
@@ -24,9 +25,44 @@ volumes:
   nextcloud-postgres-backup:
   nextcloud-data-backups:
   nextcloud-database-backups:
+  step-ca-data:
   traefik-certificates:
 
 services:
+  step-ca:
+    image: *step-ca-image
+    # Hardening: no privilege escalation via setuid binaries
+    security_opt:
+      - no-new-privileges:true
+    # Port 9000 is unprivileged, so no Linux capability needs adding back.
+    cap_drop:
+      - ALL
+    environment:
+      # First-boot init of the CA (read once; state persists in step-ca-data).
+      DOCKER_STEPCA_INIT_NAME: ${STEP_CA_NAME:-Lab CA}
+      # Every name/IP clients use to reach the CA must be listed. REQUIRED.
+      DOCKER_STEPCA_INIT_DNS_NAMES: ${STEP_CA_DNS_NAMES:?set in .env - see .env.example}
+      # Password for the CA keys and the default "admin" provisioner. REQUIRED.
+      DOCKER_STEPCA_INIT_PASSWORD: ${STEP_CA_PASSWORD:?set in .env - see .env.example}
+      DOCKER_STEPCA_INIT_REMOTE_MANAGEMENT: "true"
+      # Create the initial ACME provisioner (named "admin").
+      DOCKER_STEPCA_INIT_ACME: "true"
+    ports:
+      # LAN only - never forward 9000 on the router. With a private CA no
+      # validation traffic ever leaves the LAN.
+      - "9000:9000"
+    volumes:
+      - step-ca-data:/home/step
+    networks:
+      - traefik-network
+    healthcheck:
+      test: ["CMD-SHELL", "step ca health --ca-url https://localhost:9000 --root /home/step/certs/root_ca.crt"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
   traefik:
     image: *traefik-image
     # Hardening: no privilege escalation via setuid binaries
@@ -78,12 +114,16 @@ services:
       # Prevent automatic exposure of all containers; only expose containers
       # with "traefik.enable=true"
       - "--providers.docker.exposedbydefault=false"
-      # Use ACME (Let's Encrypt) to generate/renew certificates via TLS challenge
-      - "--certificatesresolvers.letsencrypt.acme.tlschallenge=true"
-      # The email address used by Let's Encrypt for renewal notices
-      - "--certificatesresolvers.letsencrypt.acme.email=${TRAEFIK_ACME_EMAIL:?set in .env - see .env.example}"
-      # The file where ACME certificates are stored inside the container
-      - "--certificatesresolvers.letsencrypt.acme.storage=/etc/traefik/acme/acme.json"
+      # Certificates come from the LAN-only step-ca via its ACME endpoint
+      # (/acme/admin/directory). step-ca runs on the same LAN, so its http-01
+      # validation reaches this Traefik on port 80 - nothing needs to be
+      # reachable from the internet. (http-01 cannot issue wildcards; each
+      # router hostname gets its own cert.)
+      - "--certificatesresolvers.lan.acme.caServer=https://step-ca:9000/acme/admin/directory"
+      - "--certificatesresolvers.lan.acme.email=${TRAEFIK_ACME_EMAIL:-admin@lab.local}"
+      - "--certificatesresolvers.lan.acme.storage=/etc/traefik/acme/acme.json"
+      - "--certificatesresolvers.lan.acme.httpchallenge=true"
+      - "--certificatesresolvers.lan.acme.httpchallenge.entrypoint=web"
       # Enable Prometheus metrics
       - "--metrics.prometheus=true"
       # Configure Prometheus histogram buckets
@@ -95,6 +135,13 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - traefik-certificates:/etc/traefik/acme
+      # Read-only view of the step-ca state so Traefik trusts the CA root when
+      # calling its ACME endpoint (see SSL_CERT_FILE in environment below).
+      - step-ca-data:/step-ca:ro
+    environment:
+      # Trust the step-ca root when Traefik calls its ACME endpoint.
+      SSL_CERT_FILE: /step-ca/certs/root_ca.crt
+      LEGO_CA_CERTIFICATES: /step-ca/certs/root_ca.crt
     networks:
       - traefik-network
     ports:
@@ -113,7 +160,7 @@ services:
       - "traefik.http.routers.dashboard.rule=Host(`${TRAEFIK_HOSTNAME:?set in .env - see .env.example}`)"
       - "traefik.http.routers.dashboard.entrypoints=websecure"
       - "traefik.http.routers.dashboard.tls=true"
-      - "traefik.http.routers.dashboard.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.dashboard.tls.certresolver=lan"
       - "traefik.http.routers.dashboard.service=api@internal"
       # Basic Authentication for the Traefik dashboard
       - "traefik.http.routers.dashboard.middlewares=authtraefik"
@@ -122,6 +169,9 @@ services:
       - "traefik.http.services.dashboard.loadbalancer.server.port=8080"
       # Pass the original Host header to the backend
       - "traefik.http.services.dashboard.loadbalancer.passhostheader=true"
+    depends_on:
+      step-ca:
+        condition: service_healthy
     restart: unless-stopped
 
   postgres:
@@ -282,8 +332,7 @@ services:
       - "traefik.http.services.nextcloud.loadbalancer.server.port=80"
       # Enable TLS on this router
       - "traefik.http.routers.nextcloud.tls=true"
-      # Use Let's Encrypt for certificate management
-      - "traefik.http.routers.nextcloud.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.nextcloud.tls.certresolver=lan"
       # Pass the original Host header to the container
       - "traefik.http.services.nextcloud.loadbalancer.passhostheader=true"
       # Apply middlewares for security headers and compression
