@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-COMPOSE_FILE="nextcloud-traefik-letsencrypt-docker-compose.yml"
+COMPOSE_FILE="compose.yml"
 PROJECT="${COMPOSE_PROJECT_NAME:-nextcloud}"
 DRY_RUN=false
 ALLOW_MAJOR=false
@@ -60,7 +60,7 @@ new_major="${latest#v}";  new_major="${new_major%%.*}"
 if [ "$new_major" != "$cur_major" ] && [ "$ALLOW_MAJOR" != "true" ]; then
   echo "refusing to cross a major version unattended: $current -> $latest" >&2
   echo "read the release notes, then re-run with --allow-major:" >&2
-  echo "  https://github.com/heyvaldemar/nextcloud-traefik-letsencrypt-docker-compose/releases/tag/$latest" >&2
+  echo "https://github.com/totalscout/nextcloud-traefik-letsencrypt-docker-compose/releases/tag/$latest" >&2
   exit 3
 fi
 
