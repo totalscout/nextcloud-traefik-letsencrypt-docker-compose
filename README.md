@@ -1,4 +1,4 @@
-# Nextcloud + Traefik + Let's Encrypt on Docker Compose
+# Nextcloud + Traefik + private CA (step-ca) on Docker Compose
 
 [![Deployment Verification](https://github.com/heyvaldemar/nextcloud-traefik-letsencrypt-docker-compose/actions/workflows/deployment-verification.yml/badge.svg?branch=main)](https://github.com/heyvaldemar/nextcloud-traefik-letsencrypt-docker-compose/actions/workflows/deployment-verification.yml)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14834/badge)](https://www.bestpractices.dev/projects/14834)
@@ -22,7 +22,7 @@
 - [Security Notes](#security-notes)
 - [About the maintainer](#about-the-maintainer)
 
-This repository deploys Nextcloud behind Traefik with automatic Let's Encrypt TLS, backed by PostgreSQL and Redis, with a dedicated cron container for background jobs, a scheduled backup container (database + application data), and companion restore scripts. One `docker compose up` away from a production-shaped private cloud at `https://your-domain`.
+This repository deploys Nextcloud behind Traefik with automatic TLS from a LAN-only private CA (step-ca), backed by PostgreSQL and Redis, with a dedicated cron container for background jobs, a scheduled backup container (database + application data), and companion restore scripts. One `docker compose up` away from a production-shaped private cloud at `https://your-domain`.
 
 📙 Full narrative installation guide on the blog: [heyvaldemar.com/install-nextcloud-using-docker-compose/](https://www.heyvaldemar.com/install-nextcloud-using-docker-compose/).
 
@@ -31,7 +31,7 @@ This repository deploys Nextcloud behind Traefik with automatic Let's Encrypt TL
 | Need | This stack | Manual install | Nextcloud AIO | Other compose examples |
 |------|-----------|----------------|---------------|------------------------|
 | Ready to deploy in <10 min | ✅ | ❌ hours of setup | ✅ | Often |
-| TLS via Let's Encrypt, auto-renewed | ✅ Traefik ACME built-in | Manual certbot | ✅ | Varies |
+| TLS via LAN-only step-ca, auto-renewed | ✅ Traefik ACME built-in | Manual certbot | ✅ | Varies |
 | PostgreSQL + Redis wired with healthchecks | ✅ | Separate installs | ✅ | Varies |
 | Dedicated cron container for background jobs | ✅ | Manual crontab | ✅ | Often missing |
 | Scheduled DB **and** data backups + pruning | ✅ | Manual cron | Borg-based | Rare |
@@ -41,15 +41,15 @@ This repository deploys Nextcloud behind Traefik with automatic Let's Encrypt TL
 | CI-verified install on every push | ✅ waits for `installed:true` | N/A | ❌ | Rare |
 | Credentials via env (never committed) | ✅ | N/A | ✅ | Often committed plaintext |
 
-Six moving parts (Traefik + Nextcloud + cron + Postgres + Redis + backups). No Kubernetes prerequisites, no manual certificate management.
+Seven moving parts (step-ca + Traefik + Nextcloud + cron + Postgres + Redis + backups). No Kubernetes prerequisites, no manual certificate management.
 
 ## Prerequisites
 
 Before you start, you need:
 
-- **A Linux server** with a public IP. Tested on Ubuntu 22.04 LTS+ and Debian 12+. Local Mac/Windows works for dev; production is Linux.
+- **A Linux server on your LAN.** Tested on Ubuntu 22.04 LTS+ and Debian 12+. Local Mac/Windows works for dev; production is Linux.
 - **Docker Engine 24+ and Docker Compose 2.20+.** Quick check: `docker version` and `docker compose version`.
-- **A domain you control,** with two `A` records pointing at your server's public IP: one for Nextcloud (e.g. `nextcloud.example.com`), one for the Traefik dashboard (e.g. `traefik.nextcloud.example.com`). DNS must propagate before deploy or the Let's Encrypt TLS-ALPN challenge will fail.
+- **LAN DNS you control** (router, AdGuard, Pi-hole): records for the Nextcloud and dashboard hostnames (e.g. `nextcloud.nas.lan`, `traefik.nas.lan`) pointing at the server's LAN IP. With the bundled step-ca, no public DNS and no inbound ports are needed — ACME http-01 validation stays on the LAN.
 - **Ports 80 and 443 open** on the server's firewall and not bound by another service.
 - **~2 GB free RAM and 1 free CPU** for the running stack, plus disk sized to the files you plan to store and the backup retention window.
 
@@ -60,33 +60,30 @@ Before you start, you need:
 git clone https://github.com/heyvaldemar/nextcloud-traefik-letsencrypt-docker-compose
 cd nextcloud-traefik-letsencrypt-docker-compose
 
-# 2. Create the two Docker networks the stack expects
-docker network create traefik-network
-docker network create nextcloud-network
-
-# 3. Copy the environment template and fill in required values
+# 2. Copy the environment template and fill in required values
+#    (compose creates the Docker networks itself)
 cp .env.example .env
 $EDITOR .env
 # ^ Required: NEXTCLOUD_DB_PASSWORD, NEXTCLOUD_REDIS_PASSWORD,
 #   NEXTCLOUD_ADMIN_PASSWORD, NEXTCLOUD_HOSTNAME, NEXTCLOUD_URL,
-#   TRAEFIK_HOSTNAME, TRAEFIK_ACME_EMAIL, TRAEFIK_BASIC_AUTH.
+#   TRAEFIK_HOSTNAME, TRAEFIK_BASIC_AUTH, STEP_CA_PASSWORD, STEP_CA_DNS_NAMES.
 #   See .env.example for generation commands.
 
-# 4. Deploy
-docker compose -f nextcloud-traefik-letsencrypt-docker-compose.yml -p nextcloud up -d
+# 3. Deploy
+docker compose -p nextcloud up -d
 ```
 
-First boot runs the full Nextcloud installer against Postgres: within a couple of minutes `https://${NEXTCLOUD_HOSTNAME}` serves the login page with a fresh Let's Encrypt certificate. Log in with `NEXTCLOUD_ADMIN_USERNAME` / `NEXTCLOUD_ADMIN_PASSWORD`.
+First boot runs the full Nextcloud installer against Postgres: within a couple of minutes `https://${NEXTCLOUD_HOSTNAME}` serves the login page with a fresh certificate issued by the LAN CA (step-ca). Log in with `NEXTCLOUD_ADMIN_USERNAME` / `NEXTCLOUD_ADMIN_PASSWORD`.
 
 ### What success looks like
 
 ```bash
 # All services should report healthy / up:
-docker compose -f nextcloud-traefik-letsencrypt-docker-compose.yml -p nextcloud ps
+docker compose -p nextcloud ps
 
 # The installer finished:
 curl -fsS "https://${NEXTCLOUD_HOSTNAME}/status.php"
-# Expected: {"installed":true, ... "versionstring":"34.0.3", ...}
+# Expected: {"installed":true, ... "versionstring":"35.0.3", ...}
 
 # Traefik issued a certificate:
 docker compose -p nextcloud logs traefik | grep -i "adding certificate"
@@ -97,21 +94,21 @@ docker compose -p nextcloud logs backups | tail -3
 
 ### Common first-deploy issues
 
-- **Cert issuance fails.** DNS hasn't propagated or port 80 isn't reachable from the internet. Confirm with `dig +short ${NEXTCLOUD_HOSTNAME}` and `curl -I http://${NEXTCLOUD_HOSTNAME}` from outside the server.
+- **Cert issuance fails.** step-ca must resolve `${NEXTCLOUD_HOSTNAME}` to this server via LAN DNS and reach port 80 on it. Confirm with `dig +short ${NEXTCLOUD_HOSTNAME}` on the server and `curl -I http://${NEXTCLOUD_HOSTNAME}` from another LAN machine; check `docker compose -p nextcloud logs step-ca`.
 - **`docker compose up` fails with `set in .env`.** A required variable is empty; the error names it. Generate values per the comments in `.env.example`.
-- **`network nextcloud-network not found`.** Step 2 was skipped.
 - **`status.php` shows `"installed":false` for a long time.** The installer runs on first boot only; check `docker compose -p nextcloud logs nextcloud` for database connection errors (usually a typo'd `NEXTCLOUD_DB_PASSWORD` after a previous boot already initialized the Postgres volume).
 
 ### Apply `.env` or compose-file changes
 
 ```bash
-docker compose -f nextcloud-traefik-letsencrypt-docker-compose.yml -p nextcloud up -d --force-recreate
+docker compose -p nextcloud up -d --force-recreate
 ```
 
 ## Features
 
 - **Nextcloud** latest stable (35.0.3) with PostgreSQL 16 backing store and Redis caching/locking.
-- **Traefik v3** reverse proxy with automatic HTTP→HTTPS redirect, Let's Encrypt TLS-ALPN certificate issuance, CalDAV/CardDAV well-known redirects, and HSTS security headers preconfigured.
+- **step-ca private CA** issuing LAN certificates over ACME http-01 — no public DNS, no router port forwards.
+- **Traefik v3** reverse proxy with automatic HTTP→HTTPS redirect, certificate issuance from step-ca, CalDAV/CardDAV well-known redirects, and HSTS security headers preconfigured.
 - **Dedicated cron container** running Nextcloud background jobs on schedule (see [Background jobs via cron](#background-jobs-via-cron)).
 - **Basic-auth protected Traefik dashboard** on a separate hostname.
 - **Scheduled backups of both the database and application data** with configurable interval, retention, and destination paths.
@@ -179,7 +176,7 @@ Before exposing this to real users, check every box:
 - [ ] **Strong secrets everywhere.** `NEXTCLOUD_DB_PASSWORD`, `NEXTCLOUD_REDIS_PASSWORD`, `NEXTCLOUD_ADMIN_PASSWORD` at 24+ random characters; regenerate the Traefik dashboard BCrypt hash per deployment.
 - [ ] **Enable cron background jobs** in the admin UI (section above).
 - [ ] **Host-mount the backup volumes.** Named volumes die with the host. Bind-mount `POSTGRES_BACKUPS_PATH` and `DATA_BACKUPS_PATH` to host paths covered by your off-host backup solution (restic, rclone, Borg, S3 sync).
-- [ ] **Verify Let's Encrypt cert issuance** in the Traefik logs on first start.
+- [ ] **Verify cert issuance from step-ca** in the Traefik logs on first start, and that clients trust the CA root (`step-ca-data` volume, `root_ca.crt`).
 - [ ] **Plan your upgrade path.** Nextcloud upgrades one major at a time, see the upgrade note below before pulling a newer template version onto an old instance.
 - [ ] **Know the restore procedure.** Run both restore scripts against a test environment before you need them in production.
 
